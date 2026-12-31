@@ -1,0 +1,280 @@
+namespace hd_party_bot
+
+test "format_rally exact Go parity" {
+    let r = Rally {
+        name: "Башня в ГУМЕ",
+        date: "31.12.2025 21:00",
+        limit: 2,
+        initiator: Person { id: 100, name: "@BulatHD", n: 0 },
+        signed_up: [Person { id: 100, name: "@BulatHD", n: 0 }],
+        waiting_list: [],
+        penciled_in: [],
+    }
+    let want = "<tg-emoji emoji-id=\"5310228579009699834\">🎉</tg-emoji> Сбор: Башня в ГУМЕ\n<tg-emoji emoji-id=\"5433614043006903194\">📅</tg-emoji> Дата: 31.12.2025 21:00\n<tg-emoji emoji-id=\"5373335654476294839\">🔢</tg-emoji> Лимит: 2\n<tg-emoji emoji-id=\"5373012449597335010\">👤</tg-emoji> Инициатор: <a href=\"tg://user?id=100\">@BulatHD</a>\n\n<tg-emoji emoji-id=\"5470060791883374114\">✍️</tg-emoji> Записались:\n1) <a href=\"tg://user?id=100\">@BulatHD</a>\n2)\n\n<tg-emoji emoji-id=\"5334673106202010226\">✏️</tg-emoji> Карандашом:\n"
+    assert format_rally(r) == want
+    assert format_cancelled_rally(r) == "❌ СБОР ОТМЕНЁН ❌\n${want}"
+}
+
+// Telegram message.text contains plain emoji, not HTML <tg-emoji> tags, and
+// <a href="tg://user?id=..."> becomes a text_link entity with plain text.
+fn strip_html(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let in_tag = false
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 60u8 { in_tag = true; i += 1 }
+        else if b == 62u8 { in_tag = false; i += 1 }
+        else if !in_tag {
+            let n = utf8_len(b)
+            out.push(s[i..i + n])
+            i += n
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+test "trim_left_symbols skips emoji" {
+    assert trim_left_symbols("🎉 Сбор: Вечеринка") == "Сбор: Вечеринка"
+    assert trim_left_symbols("✍️ Записались:") == "Записались:"
+}
+
+test "parse_rally round trip" {
+    let orig = Rally {
+        name: "Вечеринка",
+        date: "12.11.2025",
+        limit: 2,
+        initiator: Person { id: 7, name: "@BulatHD", n: 0 },
+        signed_up: [Person { id: 11, name: "@alice", n: 0 }, Person { id: 12, name: "@bob", n: 1 }],
+        waiting_list: [Person { name: "@carol", n: 0 }],
+        penciled_in: [Person { id: 14, name: "@dave", n: 0 }],
+    }
+    let text = strip_html(format_rally(orig))
+    let parsed = parse_rally(text, [])
+    match parsed {
+        .Err(e) => assert e == "NO_ERROR_EXPECTED",
+        .Ok(_) => (),
+    }
+    let .Ok(r) = parsed else { assert false }
+    assert r.name == "Вечеринка"
+    assert escape_html("a<b>&c") == "a&lt;b&gt;&amp;c"
+    assert r.date == "12.11.2025"
+    assert r.limit == 2
+    assert r.initiator.name == "@BulatHD"
+    assert r.signed_up.len() == 2
+    assert r.signed_up[0].name == "@alice"
+    assert r.signed_up[1].name == "@bob"
+    assert r.signed_up[1].n == 1
+    assert r.waiting_list.len() == 1
+    assert r.waiting_list[0].name == "@carol"
+    assert r.penciled_in.len() == 1
+    assert r.penciled_in[0].name == "@dave"
+}
+
+test "parse_cmd examples" {
+    let c1 = parse_cmd("/сбор Башня в ГУМЕ 12 31.12.2025 21:00")
+    assert c1 is .Ok(_)
+    let .Ok((name, limit, date)) = c1 else { assert false }
+    assert name == "Башня в ГУМЕ"
+    assert limit == 12
+    assert date == "31.12.2025 21:00"
+
+    let c2 = parse_cmd("/party Путешествие на тот свет 2 12.11.2025")
+    assert c2 is .Ok(_)
+    let .Ok((name2, limit2, date2)) = c2 else { assert false }
+    assert name2 == "Путешествие на тот свет"
+    assert limit2 == 2
+    assert date2 == "12.11.2025"
+
+    assert parse_cmd("/сбор только имя") is .Err(_)
+}
+
+test "sendMessage request encoding" {
+    let req = SendMessageReq {
+        chat_id: -1001,
+        text: "Привет & <друг>",
+        parse_mode: .Some("HTML"),
+        message_thread_id: .None,
+        reply_markup: build_keyboard_json(),
+    }
+    let encoded = std.json.encode(req)
+    assert encoded.contains("\"chat_id\":-1001")
+    assert encoded.contains("\"parse_mode\":\"HTML\"")
+    assert encoded.contains("\"text\":\"Привет & <друг>\"")
+    assert encoded.contains("\"reply_markup\":{\"inline_keyboard\":")
+    assert !encoded.contains("message_thread_id")
+    let plain = std.json.encode(SendMessageReq {
+        chat_id: -1001,
+        text: "_usage",
+        parse_mode: .None,
+        message_thread_id: .Some(77),
+        reply_markup: "",
+    })
+    assert plain.contains("\"message_thread_id\":77")
+    assert !plain.contains("\"parse_mode\"")
+    assert !plain.contains("\"reply_markup\"")
+}
+
+test "keyboard json parity" {
+    let kb = build_keyboard_json()
+    assert kb.contains("\"text\":\"Записаться\"")
+    assert kb.contains("\"callback_data\":\"sign_up\"")
+    assert kb.contains("\"style\":\"success\"")
+    assert kb.contains("\"text\":\"Карандашом\"")
+    assert kb.contains("\"icon_custom_emoji_id\":\"5334673106202010226\"")
+    assert kb.contains("\"text\":\"Отписаться\"")
+    assert !kb.contains("\"callback_data\":\"unsign\",\"style\"")
+    assert kb.contains("\"text\":\"Отменить\"")
+    assert kb.contains("\"style\":\"danger\"")
+    assert build_resume_keyboard_json().contains("\"text\":\"Возобновить\"")
+}
+
+test "text replacements" {
+    let r = Rally {
+        name: "Старое имя",
+        date: "01.01.2026",
+        limit: 2,
+        initiator: Person { id: 1, name: "@old", n: 0 },
+        signed_up: [Person { id: 2, name: "@old", n: 0 }],
+        waiting_list: [],
+        penciled_in: [],
+    }
+    let reps: Map<str, str> = Map.new()
+    reps.insert("Старое", "Новое")
+    reps.insert("2)", "1) @new")
+    let (r2, reps2, changed) = apply_text_replacements(move r, move reps)
+    assert changed
+    assert r2.name == "Новое имя"
+    assert r2.signed_up.len() == 2
+    assert r2.signed_up[0].name == "@old"
+    assert r2.signed_up[1].name == "@new"
+    assert reps2.len() == 0
+}
+
+test "limit replacement matches bare number only" {
+    // Exact Go behavior: replacements run against model values, not formatted labels.
+    let reps1: Map<str, str> = Map.new()
+    reps1.insert("Лимит: 2", "Лимит: 5")
+    let (r1, left1, changed1) = apply_text_replacements(Rally {
+        name: "Вечеринка",
+        date: "01.01.2026",
+        limit: 2,
+        initiator: Person { id: 1, name: "@a", n: 0 },
+        signed_up: [],
+        waiting_list: [],
+        penciled_in: [],
+    }, move reps1)
+    assert !changed1
+    assert r1.limit == 2
+    assert left1.len() == 1
+
+    let reps2: Map<str, str> = Map.new()
+    reps2.insert("2", "5")
+    let (r2, left2, changed2) = apply_text_replacements(Rally {
+        name: "Вечеринка",
+        date: "01.01.2026",
+        limit: 2,
+        initiator: Person { id: 1, name: "@a", n: 0 },
+        signed_up: [],
+        waiting_list: [],
+        penciled_in: [],
+    }, move reps2)
+    assert changed2
+    assert r2.limit == 5
+    assert left2.len() == 0
+}
+
+test "unsign and rebalance" {
+    let r = Rally {
+        name: "Игра",
+        date: "01.01.2026",
+        limit: 2,
+        initiator: Person { id: 1, name: "@a", n: 0 },
+        signed_up: [Person { id: 1, name: "@a", n: 0 }, Person { id: 2, name: "@b", n: 0 }],
+        waiting_list: [Person { id: 3, name: "@c", n: 0 }],
+        penciled_in: [],
+    }
+    let (r2, ok) = unsign_global(move r, 1, "a", "A", "")
+    assert ok
+    let r3 = rebalance(move r2)
+    assert r3.signed_up.len() == 2
+    assert r3.signed_up[0].name == "@b"
+    assert r3.signed_up[1].name == "@c"
+    assert r3.waiting_list.len() == 0
+}
+
+test "decode telegram update with entities" {
+    let body = "{\"ok\":true,\"result\":[{\"update_id\":42,\"callback_query\":{\"id\":\"cb1\",\"from\":{\"id\":99,\"username\":\"BulatHD\",\"first_name\":\"B\"},\"data\":\"sign_up\",\"message\":{\"message_id\":7,\"chat\":{\"id\":-1001},\"message_thread_id\":13,\"text\":\"🎉 Сбор: Тест\\n👤 Инициатор: Имя Фамилия\\n\",\"entities\":[{\"type\":\"custom_emoji\",\"offset\":0,\"length\":2,\"custom_emoji_id\":\"5310228579009699834\"},{\"type\":\"text_mention\",\"offset\":28,\"length\":12,\"user\":{\"id\":99,\"first_name\":\"Имя\",\"last_name\":\"Фамилия\"}}]}}}]}"
+    let resp = std.json.decode<TgUpdatesResp>(body)?
+    assert resp.ok
+    assert resp.result.len() == 1
+    let cb = resp.result[0].callback_query
+    assert cb is .Some(_)
+    let .Some(c) = cb else { assert false }
+    assert c.data == "sign_up"
+    assert c.from.username == "BulatHD"
+    let msg = c.message
+    assert msg is .Some(_)
+    let .Some(m) = msg else { assert false }
+    assert m.chat.id == -1001
+    assert m.message_thread_id is .Some(13)
+    assert m.entities.len() == 2
+    assert m.entities[0].kind == "custom_emoji"
+    assert m.entities[1].kind == "text_mention"
+    assert m.entities[1].user is .Some(_)
+}
+
+test "parse_rally text_mention with UTF-16 offsets" {
+    let text = "🎉 Сбор: Вечеринка\n📅 Дата: 01.01.2026\n🔢 Лимит: 2\n👤 Инициатор: Иван Петров +2\n\n✍️ Записались:\n1)\n2)\n\n✏️ Карандашом:\n"
+    let ents: Vec<TgEntity> = [TgEntity {
+        kind: "text_mention",
+        offset: 65,
+        length: 11,
+        user: .Some(TgUser { id: 555, first_name: "Иван", last_name: "Петров" }),
+    }]
+    let parsed = parse_rally(text, ents)
+    assert parsed is .Ok(_)
+    let .Ok(r) = parsed else { assert false }
+    assert r.initiator.id == 555
+    assert r.initiator.name == "Иван Петров"
+    assert r.initiator.n == 2
+    assert r.name == "Вечеринка"
+    assert r.limit == 2
+}
+
+test "sudo rn parsing" {
+    let admin = TgUser { id: 1, username: "BulatHD" }
+    let other = TgUser { id: 2, username: "someone" }
+    let (o, n, ok) = handle_sudo_rn("/sudo rn Старое Имя||Новое Имя", admin)
+    assert ok
+    assert o == "Старое Имя"
+    assert n == "Новое Имя"
+    let (o2, n2, ok2) = handle_sudo_rn("/sudo rn a||b||c", admin)
+    assert ok2
+    assert o2 == "a"
+    assert n2 == "b||c"
+    let (_, _, ok3) = handle_sudo_rn("/sudo rn a||b", other)
+    assert !ok3
+    let (_, _, ok4) = handle_sudo_rn("/sudo rninvalid", admin)
+    assert !ok4
+}
+
+test "resume keyboard authorization" {
+    let r = Rally {
+        name: "Игра",
+        date: "01.01.2026",
+        limit: 2,
+        initiator: Person { id: 7, name: "Иван Петров", n: 0 },
+        signed_up: [],
+        waiting_list: [],
+        penciled_in: [],
+    }
+    let initiator = TgUser { id: 7, first_name: "Иван", last_name: "Петров" }
+    let admin = TgUser { id: 99, username: "BulatHD" }
+    let stranger = TgUser { id: 100, username: "stranger" }
+    assert build_resume_keyboard(r, initiator) is .Some(_)
+    assert build_resume_keyboard(r, admin) is .Some(_)
+    assert build_resume_keyboard(r, stranger) is .None
+}

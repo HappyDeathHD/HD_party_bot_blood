@@ -1,0 +1,381 @@
+namespace hd_party_bot
+
+pub struct BotState {
+    pub api_base: str = "https://api.telegram.org",
+    pub token: str = "",
+    pub offset: i64 = 0,
+    pub delete_on_cancel: bool = false,
+    pub ban_list: Vec<str> = [],
+    pub replacements: Map<str, str> = Map.new(),
+    pub last_edit_ns: i64 = 0,
+}
+
+fn log_err(prefix: str, err: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[bot] ${prefix}: ${err}")
+}
+
+fn set_reaction(st: BotState, chat_id: i64, message_id: i64, emoji: str) -> ()
+    needs { http.Client, std.sys.Stdio } {
+    let res = api_set_reaction(st.api_base, st.token, chat_id, message_id, emoji)
+    match res {
+        .Err(e) => log_err("setMessageReaction", e),
+        .Ok(_) => (),
+    }
+}
+
+fn answer_callback(st: BotState, callback_id: str, text: str) -> ()
+    needs { http.Client, std.sys.Stdio } {
+    let res = api_answer_callback(st.api_base, st.token, callback_id, text)
+    match res {
+        .Err(e) => log_err("answerCallbackQuery", e),
+        .Ok(_) => (),
+    }
+}
+
+fn edit_ignore_not_modified(move st: BotState, chat_id: i64, message_id: i64, text: str, markup: str) -> BotState
+    needs { http.Client, std.sys.Stdio, std.sys.Clock } {
+    while st.last_edit_ns > 0 && std.time.wall_ns() - st.last_edit_ns < 1100000000i64 {
+        std.time.sleep(std.time.millis(100))
+    }
+    let res = api_edit_message_text(st.api_base, st.token, chat_id, message_id, text, markup)
+    st.last_edit_ns = std.time.wall_ns()
+    match res {
+        .Err(e) => log_err("editMessageText", e),
+        .Ok(_) => (),
+    }
+    st
+}
+
+pub fn handle_sudo_rn(text: str, user: TgUser) -> (str, str, bool) {
+    if !is_admin_user(user) { return ("", "", false) }
+    let cmd_part = text["/sudo".len()..text.len()].trim()
+    let words = fields(cmd_part)
+    if words.len() < 2 { return ("", "", false) }
+    if words[0] != "rn" { return ("", "", false) }
+    let rest = cmd_part["rn".len()..cmd_part.len()].trim()
+    let sep: i64 = -1
+    let q: u64 = 0
+    while q + 1 < rest.len() {
+        if rest.byte(q) == 124u8 && rest.byte(q + 1) == 124u8 {
+            sep = q.to_i64()
+            break
+        }
+        q += 1
+    }
+    if sep < 0 { return ("", "", false) }
+    let s: u64 = sep.to_u64()
+    let old_name = rest[0..s].trim()
+    let new_name = rest[s + 2..rest.len()].trim()
+    if old_name.len() == 0 { return ("", "", false) }
+    (old_name.clone(), new_name.clone(), true)
+}
+
+fn handle_sudo_other(move st: BotState, text: str, user: TgUser) -> (BotState, bool) {
+    if !is_admin_user(user) { return (st, false) }
+    let cmd_part = text["/sudo".len()..text.len()].trim()
+    let words = fields(cmd_part)
+    if words.len() < 1 { return (st, false) }
+    let cmd = words[0].clone()
+    if cmd == "ban" {
+        if words.len() < 2 { return (st, false) }
+        st.ban_list = add_ban(move st.ban_list, words[1].trim())
+        return (st, true)
+    } else if cmd == "unban" {
+        if words.len() < 2 { return (st, false) }
+        st.ban_list = remove_ban(st.ban_list, words[1].trim())
+        return (st, true)
+    } else if cmd == "clear" {
+        st.ban_list = []
+        st.replacements = Map.new()
+        return (st, true)
+    } else if cmd == "delete" {
+        st.delete_on_cancel = true
+        return (st, true)
+    }
+    (st, false)
+}
+
+pub fn handle_message(move st: BotState, msg: TgMessage) -> BotState
+    needs { http.Client, std.sys.Stdio } {
+    let text = msg.text.trim()
+    if text.len() == 0 || msg.from is .None { return st }
+    let from = match msg.from {
+        .Some(u) => u,
+        .None => TgUser {},
+    }
+    std.sys.Stdio.eprintln("[bot] message id=${msg.message_id} chat=${msg.chat.id} text=${text}")
+
+    if text.starts_with("/sudo") {
+        let (old_name, new_name, ok_rn) = handle_sudo_rn(text, from)
+        if ok_rn {
+            st.replacements.insert(old_name, new_name)
+            set_reaction(st, msg.chat.id, msg.message_id, "👍")
+            return st
+        }
+        let (st2, ok_other) = handle_sudo_other(move st, text, from)
+        st = st2
+        if ok_other {
+            set_reaction(st, msg.chat.id, msg.message_id, "👍")
+        } else {
+            set_reaction(st, msg.chat.id, msg.message_id, "👎")
+        }
+        return st
+    }
+
+    if !(text.starts_with("/сбор")) && !(text.starts_with("/party")) {
+        return st
+    }
+
+    if is_banned_user(st.ban_list, from.id, from.username, from.first_name, from.last_name) {
+        set_reaction(st, msg.chat.id, msg.message_id, "👎")
+        return st
+    }
+
+    let parsed = parse_cmd(text)
+    match parsed {
+        .Err(e) => {
+            let res = api_send_plain(st.api_base, st.token, msg.chat.id, e, msg.message_thread_id)
+            match res { .Err(err) => log_err("sendMessage", err), .Ok(_) => () }
+            set_reaction(st, msg.chat.id, msg.message_id, "👎")
+            return st
+        },
+        .Ok((name, limit, date)) => {
+            if limit < LIMIT_MIN || limit > LIMIT_MAX {
+                let res = api_send_plain(st.api_base, st.token, msg.chat.id, limit_range_msg(), msg.message_thread_id)
+                match res { .Err(err) => log_err("sendMessage", err), .Ok(_) => () }
+                set_reaction(st, msg.chat.id, msg.message_id, "👎")
+                return st
+            }
+            let r = Rally {
+                name: name,
+                date: date,
+                limit: limit,
+                initiator: Person { id: from.id, name: tg_user_display(from), n: 0 },
+                signed_up: [],
+                waiting_list: [],
+                penciled_in: [],
+            }
+            let body = format_rally(r)
+            let res = api_send_message(st.api_base, st.token, msg.chat.id, body, msg.message_thread_id, build_keyboard_json())
+            match res {
+                .Err(err) => {
+                    log_err("sendMessage", err)
+                    set_reaction(st, msg.chat.id, msg.message_id, "👎")
+                },
+                .Ok(mid) => {
+                    std.sys.Stdio.eprintln("[bot] sent message_id=${mid}")
+                    set_reaction(st, msg.chat.id, msg.message_id, "👍")
+                },
+            }
+            return st
+        },
+    }
+}
+
+pub fn handle_callback(move st: BotState, cb: TgCallback) -> BotState
+    needs { http.Client, std.sys.Stdio, std.sys.Clock } {
+    std.sys.Stdio.eprintln("[bot] callback: ${cb.data}")
+    let msg = match cb.message {
+        .Some(m) => m,
+        .None => {
+            answer_callback(st, cb.id, "")
+            return st
+        },
+    }
+    let from = cb.from
+    if is_banned_user(st.ban_list, from.id, from.username, from.first_name, from.last_name) {
+        answer_callback(st, cb.id, "")
+        return st
+    }
+
+    let parsed = parse_rally(msg.text, msg.entities)
+    if !(parsed is .Ok(_)) {
+        log_err("parseRally", "failed to parse rally from message")
+        answer_callback(st, cb.id, "")
+        return st
+    }
+    let r0 = match parsed {
+        .Ok(v) => v,
+        .Err(_) => Rally {},
+    }
+
+    let r = adopt_legacy(move r0, from)
+    let (r1, reps2, edited) = apply_text_replacements(move r, move st.replacements)
+    r = r1
+    st.replacements = reps2
+
+    let toast = ""
+    let new_text = ""
+    let new_markup: Option<str> = .None
+
+    let is_initiator = person_same_user(r.initiator, from.id, from.username, from.first_name, from.last_name)
+    let data = cb.data.clone()
+
+    if data == "sign_up" {
+        let pi = min_pencil_index(r.penciled_in, from.id, from.username, from.first_name, from.last_name)
+        if pi != -1 {
+            let p = r.penciled_in[pi.to_u64()].clone()
+            r.penciled_in = remove_at(r.penciled_in, pi.to_u64())
+            if r.signed_up.len() < r.limit {
+                r.signed_up.push(p)
+            } else {
+                r.waiting_list.push(p)
+            }
+            edited = true
+        } else {
+            let inst = next_instance(r, from.id, from.username, from.first_name, from.last_name)
+            if inst is .Some(p) {
+                if r.signed_up.len() < r.limit {
+                    r.signed_up.push(p)
+                } else {
+                    r.waiting_list.push(p)
+                }
+                edited = true
+            } else {
+                toast = "Максимум ${MAX_PLUS_FRIENDS} друзей уже записано"
+            }
+        }
+    } else if data == "sign_up_pencil" {
+        let inst = next_instance(r, from.id, from.username, from.first_name, from.last_name)
+        if inst is .Some(p) {
+            r.penciled_in.push(p)
+            edited = true
+        } else {
+            toast = "Максимум ${MAX_PLUS_FRIENDS} друзей уже записано"
+        }
+    } else if data == "unsign" {
+        let (r2, ok) = unsign_global(move r, from.id, from.username, from.first_name, from.last_name)
+        r = r2
+        if ok {
+            edited = true
+        } else {
+            toast = "Вас нет в списке"
+            let names = std.text.join(legacy_names(r), ", ")
+            log_err("unsign miss", "id=${from.id} name=${tg_user_display(from)}; записи без ID: ${names}")
+        }
+    } else if data == "cancel" {
+        if is_initiator || is_admin_user(from) {
+            if st.delete_on_cancel && is_admin_user(from) {
+                st.delete_on_cancel = false
+                let del = api_delete_message(st.api_base, st.token, msg.chat.id, msg.message_id)
+                match del { .Err(e) => log_err("deleteMessage", e), .Ok(_) => () }
+                answer_callback(st, cb.id, "Сообщение удалено")
+                return st
+            }
+            r.signed_up = filter_banned(r.signed_up, st.ban_list)
+            r.waiting_list = filter_banned(r.waiting_list, st.ban_list)
+            r.penciled_in = filter_banned(r.penciled_in, st.ban_list)
+            new_text = format_cancelled_rally(r)
+            new_markup = build_resume_keyboard(r, from)
+            edited = true
+            toast = "Сбор отменён"
+        }
+    } else if data == "resume" {
+        if is_initiator || is_admin_user(from) {
+            new_text = ""
+            new_markup = .Some(build_keyboard_json())
+            edited = true
+            toast = "Сбор возобновлён"
+        }
+    }
+
+    answer_callback(st, cb.id, toast)
+
+    if !edited { return st }
+
+    r.signed_up = filter_banned(r.signed_up, st.ban_list)
+    r.waiting_list = filter_banned(r.waiting_list, st.ban_list)
+    r.penciled_in = filter_banned(r.penciled_in, st.ban_list)
+    r = rebalance(move r)
+
+    let body = if data != "cancel" || new_text.len() == 0 {
+        format_rally(r)
+    } else {
+        new_text
+    }
+    let markup = match new_markup {
+        .Some(m) => m,
+        .None => build_keyboard_json(),
+    }
+    st = edit_ignore_not_modified(move st, msg.chat.id, msg.message_id, body, markup)
+    st
+}
+
+pub fn poll_once(move st: BotState) -> BotState
+    needs { http.Client, std.sys.Stdio, std.sys.Clock } {
+    let res = api_get_updates(st.api_base, st.token, st.offset, 120, 100)
+    match res {
+        .Err(e) => {
+            log_err("getUpdates", e)
+            std.time.sleep(std.time.seconds(2))
+            return st
+        },
+        .Ok(updates) => {
+            std.sys.Stdio.eprintln("[bot] poll ok updates=${updates.len()} offset=${st.offset}")
+            let i: u64 = 0
+            while i < updates.len() {
+                let u = updates[i]
+                if u.update_id >= st.offset {
+                    st.offset = u.update_id + 1
+                }
+                if u.callback_query is .Some(cb) {
+                    st = handle_callback(move st, cb)
+                }
+                if u.message is .Some(msg) {
+                    st = handle_message(move st, msg)
+                }
+                i += 1
+            }
+            return st
+        },
+    }
+}
+
+fn env_var(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+pub fn run_bot() -> () needs { http.Client, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let token = env_var("TELEGRAM_APITOKEN")
+    if token.len() == 0 {
+        std.sys.Stdio.eprintln("TELEGRAM_APITOKEN is empty")
+        return
+    }
+    let st = BotState {
+        api_base: "https://api.telegram.org",
+        token: token.clone(),
+        offset: 0,
+        delete_on_cancel: false,
+        ban_list: [],
+        replacements: Map.new(),
+        last_edit_ns: 0,
+    }
+
+    let me = api_get_me(st.api_base, st.token)
+    match me {
+        .Ok(name) => std.sys.Stdio.eprintln("Bot authorized on account @${name}"),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("getMe failed: ${e}")
+            return
+        },
+    }
+
+    let state = st
+    while true {
+        state = poll_once(move state)
+    }
+}
+
+pub fn main() -> u8
+    needs { std.sys.Host }
+{
+    provide { http.DnsLookup, std.tasks.PoolTasks, tls.Unaudited } {
+        provide { http.Client.Live } {
+            run_bot()
+            0u8
+        }
+    }
+}

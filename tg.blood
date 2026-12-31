@@ -1,0 +1,383 @@
+namespace hd_party_bot
+
+// Minimal Telegram Bot API client over http.Client (typed JSON via std.json).
+
+@derive(std.Json)
+pub struct TgUser {
+    pub id: i64 = 0,
+    pub username: str = "",
+    pub first_name: str = "",
+    pub last_name: str = "",
+}
+
+@derive(Copy, std.Json)
+pub struct TgChat {
+    pub id: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct TgEntity {
+    @std.Json(rename: "type")
+    pub kind: str = "",
+    pub offset: u64 = 0,
+    pub length: u64 = 0,
+    pub user: Option<TgUser> = .None,
+}
+
+@derive(std.Json)
+pub struct TgMessage {
+    pub message_id: i64 = 0,
+    pub chat: TgChat = TgChat {},
+    pub from: Option<TgUser> = .None,
+    pub text: str = "",
+    pub entities: Vec<TgEntity> = [],
+    pub message_thread_id: Option<i64> = .None,
+}
+
+@derive(std.Json)
+pub struct TgCallback {
+    pub id: str = "",
+    pub from: TgUser = TgUser {},
+    pub message: Option<TgMessage> = .None,
+    pub data: str = "",
+}
+
+@derive(std.Json)
+pub struct TgUpdate {
+    pub update_id: i64 = 0,
+    pub message: Option<TgMessage> = .None,
+    pub callback_query: Option<TgCallback> = .None,
+}
+
+@derive(std.Json)
+pub struct TgUpdatesResp {
+    pub ok: bool = false,
+    pub result: Vec<TgUpdate> = [],
+    pub description: str = "",
+    pub error_code: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct TgMe {
+    pub username: str = "",
+}
+
+@derive(std.Json)
+pub struct TgMeResp {
+    pub ok: bool = false,
+    pub result: TgMe = TgMe {},
+    pub description: str = "",
+}
+
+@derive(Copy, std.Json)
+pub struct TgSentMsg {
+    pub message_id: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct TgSendResp {
+    pub ok: bool = false,
+    pub result: TgSentMsg = TgSentMsg {},
+    pub description: str = "",
+}
+
+@derive(Copy, std.Json)
+struct GetUpdatesReq {
+    pub offset: i64 = 0,
+    pub timeout: u64 = 0,
+    pub limit: u64 = 100,
+}
+
+@derive(std.Json)
+pub struct SendMessageReq {
+    pub chat_id: i64 = 0,
+    pub text: str = "",
+    @std.Json(omit_empty)
+    pub parse_mode: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub message_thread_id: Option<i64> = .None,
+    @std.Json(raw, omit_empty)
+    pub reply_markup: str = "",
+}
+
+@derive(std.Json)
+struct EditMessageTextReq {
+    pub chat_id: i64 = 0,
+    pub message_id: i64 = 0,
+    pub text: str = "",
+    pub parse_mode: Option<str> = .None,
+    @std.Json(raw, omit_empty)
+    pub reply_markup: str = "",
+}
+
+@derive(Copy, std.Json)
+struct DeleteMessageReq {
+    pub chat_id: i64 = 0,
+    pub message_id: i64 = 0,
+}
+
+@derive(std.Json)
+struct AnswerCallbackReq {
+    pub callback_query_id: str = "",
+    @std.Json(omit_empty)
+    pub text: str = "",
+}
+
+@derive(std.Json)
+struct ReactionItem {
+    @std.Json(rename: "type")
+    pub kind: str = "emoji",
+    pub emoji: str = "",
+}
+
+@derive(std.Json)
+struct SetReactionReq {
+    pub chat_id: i64 = 0,
+    pub message_id: i64 = 0,
+    pub reaction: Vec<ReactionItem> = [],
+}
+
+@derive(std.Json)
+pub struct InlineButton {
+    pub text: str = "",
+    pub callback_data: str = "",
+    @std.Json(omit_empty)
+    pub style: str = "",
+    @std.Json(omit_empty)
+    pub icon_custom_emoji_id: str = "",
+}
+
+@derive(std.Json)
+pub struct InlineKeyboard {
+    pub inline_keyboard: Vec<Vec<InlineButton>> = [],
+}
+
+fn url(base: str, token: str, method: str) -> str {
+    "${base}/bot${token}/${method}"
+}
+
+pub fn tg_user_display(u: TgUser) -> str {
+    display_name_user(u.id, u.username, u.first_name, u.last_name)
+}
+
+fn post_json(api_base: str, token: str, method: str, payload: str, timeout_sec: u64) -> Result<str, str>
+    needs { http.Client, std.sys.Stdio } {
+    let u = url(api_base, token, method)
+    let ms = timeout_sec * 1000
+    let timeout = http.ClientTimeout { connect_ms: 10000, headers_ms: ms, total_ms: ms + 5000, idle_ms: ms }
+    let req = http.ClientRequest.post(u).with_json_body(payload).with_timeout(timeout)
+    let res = try {
+        http.Client.execute(req)?
+    } catch {
+        err => {
+            let msg = std.text.show(err).clone()
+            std.sys.Stdio.eprintln("[tg] ${method} http error: ${msg}")
+            return .Err(msg)
+        },
+    }
+    let body = try {
+        res.text()?
+    } catch {
+        err => {
+            let msg = std.text.show(err).clone()
+            std.sys.Stdio.eprintln("[tg] ${method} body error: ${msg}")
+            return .Err(msg)
+        },
+    }
+    .Ok(body.clone())
+}
+
+fn check_ok(body: str, method: str) -> Result<bool, str> needs { std.sys.Stdio } {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(body))
+        let ok = c.bool_or("ok", false)?
+        if !ok {
+            let d = c.str_or("description", "telegram error")?.clone()
+            std.sys.Stdio.eprintln("[tg] ${method} not ok: ${d}")
+            return .Err(d)
+        }
+        .Ok(true)
+    } catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("[tg] ${method} bad json response")
+            .Err("bad json response")
+        },
+    }
+}
+
+pub fn api_get_updates(api_base: str, token: str, offset: i64, timeout_sec: u64, limit: u64) -> Result<Vec<TgUpdate>, str>
+    needs { http.Client, std.sys.Stdio } {
+    let req = GetUpdatesReq { offset: offset, timeout: timeout_sec, limit: limit }
+    let body_res = post_json(api_base, token, "getUpdates", std.json.encode(req), timeout_sec + 15)
+    match body_res {
+        .Err(e) => .Err(e),
+        .Ok(b) => {
+            let parsed = try {
+                std.json.decode<TgUpdatesResp>(b)?
+            } catch {
+                std.json.Bad { .. } => {
+                    std.sys.Stdio.eprintln("[tg] getUpdates bad json")
+                    return .Err("bad json from telegram")
+                },
+            }
+            if !(parsed.ok) {
+                std.sys.Stdio.eprintln("[tg] getUpdates not ok: ${parsed.description}")
+                return .Err(parsed.description)
+            }
+            .Ok(parsed.result)
+        },
+    }
+}
+
+pub fn api_get_me(api_base: str, token: str) -> Result<str, str>
+    needs { http.Client, std.sys.Stdio } {
+    let body_res = post_json(api_base, token, "getMe", "{}", 30)
+    match body_res {
+        .Err(e) => .Err(e),
+        .Ok(b) => {
+            let parsed = try {
+                std.json.decode<TgMeResp>(b)?
+            } catch {
+                std.json.Bad { .. } => return .Err("bad getMe json"),
+            }
+            if !(parsed.ok) {
+                std.sys.Stdio.eprintln("[tg] getMe not ok: ${parsed.description}")
+                return .Err(parsed.description)
+            }
+            .Ok(parsed.result.username)
+        },
+    }
+}
+
+fn api_send_message_with_mode(api_base: str, token: str, chat_id: i64, text: str, thread_id: Option<i64>, parse_mode: Option<str>, reply_markup: str) -> Result<i64, str>
+    needs { http.Client, std.sys.Stdio } {
+    let req = SendMessageReq {
+        chat_id: chat_id,
+        text: text.clone(),
+        parse_mode: parse_mode.clone(),
+        message_thread_id: thread_id,
+        reply_markup: reply_markup.clone(),
+    }
+    let body_res = post_json(api_base, token, "sendMessage", std.json.encode(req), 30)
+    match body_res {
+        .Err(e) => .Err(e),
+        .Ok(b) => {
+            let parsed = try {
+                std.json.decode<TgSendResp>(b)?
+            } catch {
+                std.json.Bad { .. } => return .Err("bad sendMessage json"),
+            }
+            if !(parsed.ok) {
+                std.sys.Stdio.eprintln("[tg] sendMessage not ok: ${parsed.description}")
+                return .Err(parsed.description)
+            }
+            .Ok(parsed.result.message_id)
+        },
+    }
+}
+
+pub fn api_send_message(api_base: str, token: str, chat_id: i64, text: str, thread_id: Option<i64>, reply_markup: str) -> Result<i64, str>
+    needs { http.Client, std.sys.Stdio } {
+    api_send_message_with_mode(api_base, token, chat_id, text, thread_id, .Some("HTML"), reply_markup)
+}
+
+pub fn api_send_plain(api_base: str, token: str, chat_id: i64, text: str, thread_id: Option<i64>) -> Result<i64, str>
+    needs { http.Client, std.sys.Stdio } {
+    api_send_message_with_mode(api_base, token, chat_id, text, thread_id, .None, "")
+}
+
+pub fn api_edit_message_text(api_base: str, token: str, chat_id: i64, message_id: i64, text: str, reply_markup: str) -> Result<bool, str>
+    needs { http.Client, std.sys.Stdio } {
+    let req = EditMessageTextReq {
+        chat_id: chat_id,
+        message_id: message_id,
+        text: text.clone(),
+        parse_mode: .Some("HTML"),
+        reply_markup: reply_markup.clone(),
+    }
+    let body_res = post_json(api_base, token, "editMessageText", std.json.encode(req), 30)
+    match body_res {
+        .Err(e) => .Err(e),
+        .Ok(b) => {
+            try {
+                let c = std.json.Cursor.new(std.bytes.of_str(b))
+                let ok = c.bool_or("ok", false)?
+                if !ok {
+                    let d = c.str_or("description", "telegram error")?.clone()
+                    if !d.contains("message is not modified") {
+                        std.sys.Stdio.eprintln("[tg] editMessageText not ok: ${d}")
+                        return .Err(d)
+                    }
+                    return .Ok(false)
+                }
+                .Ok(true)
+            } catch {
+                std.json.Bad { .. } => .Err("bad editMessageText json"),
+            }
+        },
+    }
+}
+
+pub fn api_delete_message(api_base: str, token: str, chat_id: i64, message_id: i64) -> Result<bool, str>
+    needs { http.Client, std.sys.Stdio } {
+    let req = DeleteMessageReq { chat_id: chat_id, message_id: message_id }
+    let body_res = post_json(api_base, token, "deleteMessage", std.json.encode(req), 30)
+    match body_res {
+        .Err(e) => .Err(e),
+        .Ok(b) => check_ok(b, "deleteMessage"),
+    }
+}
+
+pub fn api_answer_callback(api_base: str, token: str, callback_id: str, text: str) -> Result<bool, str>
+    needs { http.Client, std.sys.Stdio } {
+    let req = AnswerCallbackReq { callback_query_id: callback_id.clone(), text: text.clone() }
+    let body_res = post_json(api_base, token, "answerCallbackQuery", std.json.encode(req), 30)
+    match body_res {
+        .Err(e) => .Err(e),
+        .Ok(b) => check_ok(b, "answerCallbackQuery"),
+    }
+}
+
+pub fn api_set_reaction(api_base: str, token: str, chat_id: i64, message_id: i64, emoji: str) -> Result<bool, str>
+    needs { http.Client, std.sys.Stdio } {
+    let req = SetReactionReq {
+        chat_id: chat_id,
+        message_id: message_id,
+        reaction: [ReactionItem { kind: "emoji", emoji: emoji.clone() }],
+    }
+    let body_res = post_json(api_base, token, "setMessageReaction", std.json.encode(req), 30)
+    match body_res {
+        .Err(e) => .Err(e),
+        .Ok(b) => check_ok(b, "setMessageReaction"),
+    }
+}
+
+// --- reply markup builders (JSON) ---
+
+fn ikbtn(text: str, data: str, style: str, emoji_id: str) -> InlineButton {
+    InlineButton {
+        text: text.clone(),
+        callback_data: data.clone(),
+        style: style.clone(),
+        icon_custom_emoji_id: emoji_id.clone(),
+    }
+}
+
+pub fn build_keyboard_json() -> str {
+    let b1 = ikbtn("Записаться", "sign_up", "success", "5470060791883374114")
+    let b2 = ikbtn("Карандашом", "sign_up_pencil", "primary", "5334673106202010226")
+    let b3 = ikbtn("Отписаться", "unsign", "", "5188365693803830912")
+    let b4 = ikbtn("Отменить", "cancel", "danger", "5465665476971471368")
+    let kb = InlineKeyboard { inline_keyboard: [[b1, b2], [b3, b4]] }
+    std.json.encode(kb)
+}
+
+pub fn build_resume_keyboard_json() -> str {
+    let b1 = ikbtn("Возобновить", "resume", "primary", "5264727218734524899")
+    let kb = InlineKeyboard { inline_keyboard: [[b1]] }
+    std.json.encode(kb)
+}
+
+pub fn empty_markup_json() -> str {
+    "{\"inline_keyboard\":[]}"
+}

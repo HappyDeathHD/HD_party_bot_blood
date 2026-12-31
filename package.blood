@@ -1,0 +1,14 @@
+Package {
+    name: "hd_party_bot"
+    version: "0.1.0"
+    entry: "hd_party_bot.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], source: .Blood }
+        Dep { name: "tls", caps: [.Fs], source: .Blood }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

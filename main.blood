@@ -1,0 +1,947 @@
+namespace hd_party_bot
+
+// --- constants ---
+
+pub const ADMIN_USERNAME: str = "@BulatHD"
+pub const LIMIT_MIN: u64 = 2
+pub const LIMIT_MAX: u64 = 30
+pub const MAX_PLUS_FRIENDS: u64 = 4
+
+pub fn cmd_usage() -> str {
+    "Используйте /сбор <название> <лимит> <дата> [время]"
+}
+
+pub fn limit_range_msg() -> str {
+    "Лимит должен быть от 2 до 30"
+}
+
+// --- data ---
+
+pub struct Person {
+    pub id: i64 = 0,
+    pub name: str = "",
+    pub n: u64 = 0,
+}
+
+pub struct Rally {
+    pub name: str = "",
+    pub date: str = "",
+    pub limit: u64 = 0,
+    pub initiator: Person = Person {},
+    pub signed_up: Vec<Person> = [],
+    pub waiting_list: Vec<Person> = [],
+    pub penciled_in: Vec<Person> = [],
+}
+
+pub struct TextView {
+    pub runes: Vec<u32> = [],
+    pub idx: Vec<i32> = [],
+    pub ents: Vec<TgEntity> = [],
+}
+
+// --- small helpers ---
+
+fn is_space(r: u32) -> bool {
+    if r == 32u32 || r == 9u32 || r == 10u32 || r == 13u32 || r == 11u32 || r == 12u32 { return true }
+    if r == 0x00A0u32 || r == 0x1680u32 || r >= 0x2000u32 && r <= 0x200Au32 { return true }
+    if r == 0x2028u32 || r == 0x2029u32 || r == 0x202Fu32 || r == 0x205Fu32 || r == 0x3000u32 { return true }
+    false
+}
+
+pub fn fields(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    for c: u32 in s.chars() {
+        if is_space(c) {
+            if cur.len() > 0 {
+                out.push(cur.clone())
+                cur = ""
+            }
+        } else {
+            push_rune(mut cur, c)
+        }
+    }
+    if cur.len() > 0 { out.push(cur) }
+    out
+}
+
+pub fn squash(s: str) -> str {
+    std.text.join(fields(s), " ")
+}
+
+pub fn to_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+pub fn eq_ignore_case(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+pub fn starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    eq_ignore_case(s[0..prefix.len()], prefix)
+}
+
+fn utf8_len(lead: u8) -> u64 {
+    if lead < 0x80u8 { return 1 }
+    if lead < 0xE0u8 { return 2 }
+    if lead < 0xF0u8 { return 3 }
+    4
+}
+
+fn decode_rune_at(s: str, i: u64) -> u32 {
+    let b0: u8 = s.byte(i)
+    if b0 < 0x80u8 { return b0.to_u32() }
+    if b0 < 0xE0u8 {
+        if i + 1 >= s.len() { return 0xFFFDu32 }
+        let b1: u8 = s.byte(i + 1)
+        return ((b0 & 0x1Fu8).to_u32() << 6) | (b1 & 0x3Fu8).to_u32()
+    }
+    if b0 < 0xF0u8 {
+        if i + 2 >= s.len() { return 0xFFFDu32 }
+        let b1: u8 = s.byte(i + 1)
+        let b2: u8 = s.byte(i + 2)
+        return ((b0 & 0x0Fu8).to_u32() << 12) | ((b1 & 0x3Fu8).to_u32() << 6) | (b2 & 0x3Fu8).to_u32()
+    }
+    if i + 3 >= s.len() { return 0xFFFDu32 }
+    let b1: u8 = s.byte(i + 1)
+    let b2: u8 = s.byte(i + 2)
+    let b3: u8 = s.byte(i + 3)
+    ((b0 & 0x07u8).to_u32() << 18) | ((b1 & 0x3Fu8).to_u32() << 12) | ((b2 & 0x3Fu8).to_u32() << 6) | (b3 & 0x3Fu8).to_u32()
+}
+
+fn is_letter_or_digit(r: u32) -> bool {
+    if r >= 48u32 && r <= 57u32 { return true }
+    if r >= 65u32 && r <= 90u32 { return true }
+    if r >= 97u32 && r <= 122u32 { return true }
+    if r >= 0x0410u32 && r <= 0x044Fu32 { return true }
+    if r == 0x0401u32 || r == 0x0451u32 { return true }
+    if r >= 0x00C0u32 && r <= 0x024Fu32 && r != 0x00D7u32 && r != 0x00F7u32 { return true }
+    if r >= 0x0370u32 && r <= 0x03FFu32 { return true }
+    if r >= 0x0590u32 && r <= 0x05FFu32 { return true }
+    if r >= 0x0600u32 && r <= 0x06FFu32 { return true }
+    if r >= 0x4E00u32 && r <= 0x9FFFu32 { return true }
+    if r >= 0x3040u32 && r <= 0x30FFu32 { return true }
+    if r >= 0xAC00u32 && r <= 0xD7AFu32 { return true }
+    false
+}
+
+pub fn trim_left_symbols(s: str) -> str {
+    let bytes: [u8] = s
+    let i: u64 = 0
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        if b == 32u8 { i += 1; continue }
+        if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) {
+            break
+        }
+        if b >= 0xC2u8 {
+            let r: u32 = decode_rune_at(s, i)
+            if is_letter_or_digit(r) { break }
+            i += utf8_len(b)
+            continue
+        }
+        i += 1
+    }
+    s[i..s.len()]
+}
+
+pub fn escape_html(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 38u8 { out.push("&amp;"); i += 1 }
+        else if b == 60u8 { out.push("&lt;"); i += 1 }
+        else if b == 62u8 { out.push("&gt;"); i += 1 }
+        else if b < 128u8 { out.push(s[i..i + 1]); i += 1 }
+        else {
+            let n = utf8_len(b)
+            let end = i + n
+            if end > s.len() { out.push(s[i..s.len()]); i = s.len() }
+            else { out.push(s[i..end]); i = end }
+        }
+    }
+    out
+}
+
+fn push_rune(mut out: str, r: u32) {
+    out.push_scalar(r)
+}
+
+fn runes_to_str(runes: Vec<u32>, from: u64, to: u64) -> str {
+    let out = ""
+    let i: u64 = from
+    while i < to && i < runes.len() {
+        push_rune(mut out, runes[i])
+        i += 1
+    }
+    out
+}
+
+fn lower_rune(r: u32) -> u32 {
+    if r >= 65u32 && r <= 90u32 { return r + 32u32 }
+    if r >= 0x0410u32 && r <= 0x042Fu32 { return r + 32u32 }
+    if r == 0x0401u32 { return 0x0451u32 }
+    if r >= 0x00C0u32 && r <= 0x00DEu32 && r != 0x00D7u32 { return r + 32u32 }
+    r
+}
+
+pub fn legacy_key(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        let n: u64 = utf8_len(b)
+        let r: u32 = decode_rune_at(s, i)
+        let skip: bool = (r >= 0xFE00u32 && r <= 0xFE0Fu32)
+            || (r >= 0x200Bu32 && r <= 0x200Fu32)
+            || (r >= 0x202Au32 && r <= 0x202Eu32)
+            || (r >= 0x2060u32 && r <= 0x206Fu32)
+            || r == 0x00ADu32 || r == 0xFEFFu32
+            || r == 0x061Cu32 || r == 0x200Cu32
+        if !skip {
+            push_rune(mut out, lower_rune(r))
+        }
+        i += n
+    }
+    squash(out)
+}
+
+pub fn display_name_user(id: i64, username: str, first_name: str, last_name: str) -> str {
+    if username.len() > 0 {
+        return "@$username"
+    }
+    let name = squash("$last_name $first_name")
+    if name.len() == 0 {
+        return "id$id"
+    }
+    name
+}
+
+pub fn is_admin(username: str) -> bool {
+    if username.len() == 0 { return false }
+    eq_ignore_case("@$username", ADMIN_USERNAME)
+}
+
+pub fn is_admin_user(u: TgUser) -> bool {
+    is_admin(u.username)
+}
+
+pub fn person_same_user(p: Person, user_id: i64, username: str, first_name: str, last_name: str) -> bool {
+    if p.id != 0 {
+        return p.id == user_id
+    }
+    legacy_key(p.name) == legacy_key(display_name_user(user_id, username, first_name, last_name))
+}
+
+pub fn render_person(p: Person) -> str {
+    let s = ""
+    if p.id != 0 {
+        s = "<a href=\"tg://user?id=${p.id}\">${escape_html(p.name)}</a>"
+    } else {
+        s = escape_html(p.name)
+    }
+    if p.n > 0 {
+        s.push(" +${p.n}")
+    }
+    s
+}
+
+// --- parsing / formatting ---
+
+pub fn parse_limit(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.len() == 0 { return .None }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let b: u8 = t.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        v = v * 10 + (b - 48u8).to_u64()
+        if v > 1000000000000u64 { return .None }
+        i += 1
+    }
+    .Some(v)
+}
+
+fn parse_int(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.len() == 0 { return .None }
+    let i: u64 = 0
+    let neg = t.byte(0) == 45u8
+    if neg || t.byte(0) == 43u8 { i = 1 }
+    if i >= t.len() { return .None }
+    let v: u64 = 0
+    while i < t.len() {
+        let b: u8 = t.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        v = v * 10 + (b - 48u8).to_u64()
+        if v > 1000000000000000000u64 { return .None }
+        i += 1
+    }
+    if neg { .Some(-v.to_i64()) } else { .Some(v.to_i64()) }
+}
+
+pub fn parse_cmd(text: str) -> Result<(str, u64, str), str> {
+    let words = fields(text)
+    if words.len() < 4 {
+        return .Err(cmd_usage())
+    }
+    let lim_idx: i64 = -1
+    let limit: i64 = 0
+    let i: i64 = words.len().to_i64() - 2
+    while i >= 1 {
+        let w = words[i.to_u64()].clone()
+        let parsed = parse_int(w)
+        if parsed is .Some(v) {
+            lim_idx = i
+            limit = v
+            break
+        }
+        i = i - 1
+    }
+    if lim_idx < 2 {
+        return .Err(cmd_usage())
+    }
+    let name_parts: Vec<str> = []
+    let j: u64 = 1
+    let li: u64 = lim_idx.to_u64()
+    while j < li {
+        name_parts.push(words[j].clone())
+        j += 1
+    }
+    let name = std.text.join(name_parts, " ").trim()
+    if name.len() == 0 {
+        return .Err(cmd_usage())
+    }
+    let date_parts: Vec<str> = []
+    let k: u64 = li + 1
+    while k < words.len() {
+        date_parts.push(words[k].clone())
+        k += 1
+    }
+    let date = std.text.join(date_parts, " ")
+    if date.trim().len() == 0 {
+        return .Err(cmd_usage())
+    }
+    let ulimit: u64 = if limit < 0 { 0 } else { limit.to_u64() }
+    .Ok((name, ulimit, date))
+}
+
+pub fn parse_plus_suffix(tail: str) -> u64 {
+    let t = tail.trim()
+    if !t.starts_with("+") { return 0 }
+    let rest = t[1..t.len()].trim()
+    let v = parse_limit(rest)
+    match v {
+        .Some(n) => n,
+        .None => 0,
+    }
+}
+
+pub fn parse_legacy_entry(entry: str) -> (str, u64) {
+    let e = entry.trim()
+    let idx: i64 = -1
+    let i: u64 = 0
+    while i < e.len() {
+        if e.byte(i) == 43u8 { idx = i.to_i64() }
+        i += 1
+    }
+    if idx > 0 {
+        let base = e[0..(idx.to_u64())].trim()
+        let num = e[((idx.to_u64()) + 1)..e.len()].trim()
+        let n = parse_limit(num)
+        if n is .Some(v) {
+            if v > 0 && base.len() > 0 {
+                return (base, v)
+            }
+        }
+    }
+    (e, 0)
+}
+
+pub fn strip_numbered_prefix(line: str) -> str {
+    let bytes: [u8] = line
+    let i: u64 = 0
+    while i < bytes.len && bytes[i] == 32u8 { i += 1 }
+    let j: u64 = i
+    while j < bytes.len && bytes[j] >= 48u8 && bytes[j] <= 57u8 { j += 1 }
+    if j > i && j < bytes.len && bytes[j] == 41u8 {
+        return line[(j + 1)..line.len()].clone()
+    }
+    line.clone()
+}
+
+fn parse_person_line(line: str, numbered: bool) -> Option<Person> {
+    let src = if numbered { strip_numbered_prefix(line) } else { line.clone() }
+    let text = squash(src.trim())
+    if text.len() == 0 { return .None }
+    let (base, n) = parse_legacy_entry(text)
+    let name = squash(base)
+    if name.len() == 0 { return .None }
+    .Some(Person { id: 0, name: name.clone(), n: n })
+}
+
+pub fn new_text_view(text: str, ents: Vec<TgEntity>) -> TextView {
+    let runes: Vec<u32> = []
+    for c: u32 in text.chars() { runes.push(c) }
+    let idx: Vec<i32> = Vec.filled(runes.len() * 2 + 2, -1i32)
+    let off: u64 = 0
+    let i: u64 = 0
+    while i < runes.len() {
+        (idx.set(off, i.to_i32()) ?? ())
+        if runes[i] >= 0x10000u32 { off += 2 } else { off += 1 }
+        i += 1
+    }
+    (idx.set(off, runes.len().to_i32()) ?? ())
+    TextView { runes: runes, idx: idx, ents: ents.clone() }
+}
+
+fn text_view_at(v: TextView, off: u64) -> Option<u64> {
+    if off >= v.idx.len() { return .None }
+    let val = v.idx[off]
+    if val < 0 { return .None }
+    .Some(val.to_u64())
+}
+
+fn text_view_person(v: TextView, from: u64, to: u64, numbered: bool) -> Option<Person> {
+    let f = from
+    if numbered {
+        while f < to && is_space(v.runes[f]) { f += 1 }
+        let j = f
+        while j < to && v.runes[j] >= 48u32 && v.runes[j] <= 57u32 { j += 1 }
+        if j > f && j < to && v.runes[j] == 41u32 {
+            f = j + 1
+        }
+    }
+    let ei: u64 = 0
+    while ei < v.ents.len() {
+        let e = v.ents[ei]
+        if e.kind == "text_mention" && e.user is .Some(u) {
+            let s_opt = text_view_at(v, e.offset)
+            let en_opt = text_view_at(v, e.offset + e.length)
+            if s_opt is .Some(s) && en_opt is .Some(en0) {
+                if s >= f && s < to {
+                    let en: u64 = if en0 > to { to } else { en0 }
+                    let name = squash(runes_to_str(v.runes, s, en))
+                    if name.len() == 0 {
+                        name = display_name_user(u.id, u.username, u.first_name, u.last_name)
+                    }
+                    let plus = parse_plus_suffix(runes_to_str(v.runes, en, to))
+                    return .Some(Person { id: u.id, name: name, n: plus })
+                }
+            }
+        }
+        ei += 1
+    }
+    let text = squash(runes_to_str(v.runes, f, to))
+    if text.len() == 0 { return .None }
+    let (base, n) = parse_legacy_entry(text)
+    let name = squash(base)
+    if name.len() == 0 { return .None }
+    .Some(Person { id: 0, name: name, n: n })
+}
+
+pub fn parse_rally(text: str, ents: Vec<TgEntity>) -> Result<Rally, str> {
+    let v = new_text_view(text, ents)
+    let r = Rally {}
+    let state = ""
+    let start: u64 = 0
+    while start <= v.runes.len() {
+        let end = start
+        while end < v.runes.len() && v.runes[end] != 10u32 { end += 1 }
+        let line = runes_to_str(v.runes, start, end)
+        let s = trim_left_symbols(line.trim())
+        if s.starts_with("Сбор:") {
+            r.name = s["Сбор:".len()..s.len()].trim()
+        } else if s.starts_with("Дата:") {
+            r.date = s["Дата:".len()..s.len()].trim()
+        } else if s.starts_with("Лимит:") {
+            let limit_str = s["Лимит:".len()..s.len()].trim()
+            let limit: u64 = 0
+            if limit_str.len() > 0 {
+                let val = parse_int(limit_str)
+                match val {
+                    .Some(n) => {
+                        if n < 0 { return .Err("invalid limit") }
+                        limit = n.to_u64()
+                    },
+                    .None => { return .Err("invalid limit") },
+                }
+            }
+            r.limit = limit
+        } else if s.starts_with("Инициатор:") {
+            let colon = start
+            while colon < end && v.runes[colon] != 58u32 { colon += 1 }
+            let p = text_view_person(v, colon + 1, end, false)
+            if p is .Some(person) {
+                r.initiator = person
+            }
+        } else if s.starts_with("Записались:") {
+            state = "signed"
+        } else if s.starts_with("Карандашом:") {
+            state = "pencil"
+        } else if s.starts_with("Лист ожидания:") {
+            state = "waiting"
+        } else if s.len() == 0 {
+            // skip empty line
+        } else if state == "signed" {
+            let p = text_view_person(v, start, end, true)
+            if p is .Some(person) { r.signed_up.push(person) }
+        } else if state == "waiting" {
+            let p = text_view_person(v, start, end, true)
+            if p is .Some(person) { r.waiting_list.push(person) }
+        } else if state == "pencil" {
+            let p = text_view_person(v, start, end, false)
+            if p is .Some(person) { r.penciled_in.push(person) }
+        }
+        start = end + 1
+    }
+    if r.name.len() == 0 || r.date.len() == 0 || r.initiator.name.len() == 0 {
+        return .Err("missing fields in structure")
+    }
+    .Ok(r)
+}
+
+pub fn format_rally(r: Rally) -> str {
+    let sb = ""
+    sb.push("<tg-emoji emoji-id=\"5310228579009699834\">🎉</tg-emoji> Сбор: ${escape_html(r.name)}\n")
+    sb.push("<tg-emoji emoji-id=\"5433614043006903194\">📅</tg-emoji> Дата: ${escape_html(r.date)}\n")
+    sb.push("<tg-emoji emoji-id=\"5373335654476294839\">🔢</tg-emoji> Лимит: ${r.limit}\n")
+    sb.push("<tg-emoji emoji-id=\"5373012449597335010\">👤</tg-emoji> Инициатор: ${render_person(r.initiator)}\n\n")
+    sb.push("<tg-emoji emoji-id=\"5470060791883374114\">✍️</tg-emoji> Записались:\n")
+    let main_count: u64 = r.signed_up.len()
+    let i: u64 = 0
+    while i < r.limit {
+        if i < main_count {
+            sb.push("${i + 1}) ${render_person(r.signed_up[i])}\n")
+        } else {
+            sb.push("${i + 1})\n")
+        }
+        i += 1
+    }
+    if r.waiting_list.len() > 0 {
+        sb.push("\n<tg-emoji emoji-id=\"5451646226975955576\">⏳</tg-emoji> Лист ожидания:\n")
+        let j: u64 = 0
+        while j < r.waiting_list.len() {
+            sb.push("${r.limit + j + 1}) ${render_person(r.waiting_list[j])}\n")
+            j += 1
+        }
+    }
+    sb.push("\n<tg-emoji emoji-id=\"5334673106202010226\">✏️</tg-emoji> Карандашом:\n")
+    let k: u64 = 0
+    while k < r.penciled_in.len() {
+        sb.push("${render_person(r.penciled_in[k])}\n")
+        k += 1
+    }
+    sb
+}
+
+pub fn format_cancelled_rally(r: Rally) -> str {
+    "❌ СБОР ОТМЕНЁН ❌\n${format_rally(r)}"
+}
+
+pub fn build_resume_keyboard(r: Rally, user: TgUser) -> Option<str> {
+    if !(person_same_user(r.initiator, user.id, user.username, user.first_name, user.last_name)) && !is_admin_user(user) {
+        return .None
+    }
+    .Some(build_resume_keyboard_json())
+}
+
+pub fn lists(r: Rally) -> Vec<Vec<Person>> {
+    [r.signed_up.clone(), r.waiting_list.clone(), r.penciled_in.clone()]
+}
+
+pub fn adopt_legacy(move r: Rally, u: TgUser) -> Rally {
+    let key = legacy_key(display_name_user(u.id, u.username, u.first_name, u.last_name))
+    if r.initiator.id == 0 && legacy_key(r.initiator.name) == key {
+        r.initiator.id = u.id
+    }
+    let i: u64 = 0
+    while i < r.signed_up.len() {
+        if r.signed_up[i].id == 0 && legacy_key(r.signed_up[i].name) == key {
+            let p = r.signed_up[i].clone()
+            p.id = u.id
+            (r.signed_up.set(i, p) ?? ())
+        }
+        i += 1
+    }
+    i = 0
+    while i < r.waiting_list.len() {
+        if r.waiting_list[i].id == 0 && legacy_key(r.waiting_list[i].name) == key {
+            let p = r.waiting_list[i].clone()
+            p.id = u.id
+            (r.waiting_list.set(i, p) ?? ())
+        }
+        i += 1
+    }
+    i = 0
+    while i < r.penciled_in.len() {
+        if r.penciled_in[i].id == 0 && legacy_key(r.penciled_in[i].name) == key {
+            let p = r.penciled_in[i].clone()
+            p.id = u.id
+            (r.penciled_in.set(i, p) ?? ())
+        }
+        i += 1
+    }
+    r
+}
+
+pub fn legacy_names(r: Rally) -> Vec<str> {
+    let out: Vec<str> = []
+    let all = lists(r)
+    let i: u64 = 0
+    while i < all.len() {
+        let j: u64 = 0
+        while j < all[i].len() {
+            if all[i][j].id == 0 { out.push(all[i][j].name.clone()) }
+            j += 1
+        }
+        i += 1
+    }
+    out
+}
+
+// --- slot / text replacements ---
+
+fn slot_old_num(s: str) -> Option<str> {
+    if s.len() == 0 || s.byte(s.len() - 1) != 41u8 { return .None }
+    let body = s[0..s.len() - 1]
+    if body.len() == 0 { return .None }
+    let i: u64 = 0
+    while i < body.len() {
+        if body.byte(i) < 48u8 || body.byte(i) > 57u8 { return .None }
+        i += 1
+    }
+    .Some(body.clone())
+}
+
+fn strip_slot_head(s: str) -> str {
+    let t = s.trim()
+    let bytes: [u8] = t
+    let i: u64 = 0
+    while i < bytes.len && bytes[i] >= 48u8 && bytes[i] <= 57u8 { i += 1 }
+    if i > 0 && i < bytes.len && bytes[i] == 41u8 {
+        i += 1
+        while i < bytes.len && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 10u8 || bytes[i] == 13u8) { i += 1 }
+        return t[i..t.len()].clone()
+    }
+    t.clone()
+}
+
+fn insert_at(list: Vec<Person>, at: u64, p: Person) -> Vec<Person> {
+    let pos: u64 = if at < list.len() { at } else { list.len() }
+    let out: Vec<Person> = []
+    let i: u64 = 0
+    while i < list.len() {
+        if i == pos { out.push(p.clone()) }
+        out.push(list[i].clone())
+        i += 1
+    }
+    if pos >= list.len() { out.push(p.clone()) }
+    out
+}
+
+pub fn apply_slot_replacement(move r: Rally, num_str: str, new_name: str) -> (Rally, bool) {
+    let n_opt = parse_limit(num_str)
+    let n: u64 = 0
+    if n_opt is .Some(nv) {
+        n = nv
+    } else {
+        return (r, false)
+    }
+    if n < 1 { return (r, false) }
+    let rest = strip_slot_head(new_name).trim()
+    let (base, plus) = parse_legacy_entry(rest)
+    let name = squash(base)
+    if name.len() == 0 { return (r, false) }
+    let p = Person { id: 0, name: name, n: plus }
+    if n <= r.limit {
+        r.signed_up = insert_at(r.signed_up, n - 1, p)
+    } else {
+        r.waiting_list = insert_at(r.waiting_list, n - r.limit - 1, p)
+    }
+    (r, true)
+}
+
+fn replace_in_str(s: str, old: str, new: str) -> (str, bool) {
+    if !s.contains(old) { return (s.clone(), false) }
+    (s.replace(old, new), true)
+}
+
+fn replace_person(p: Person, old: str, new: str) -> (Person, bool) {
+    if p.n > 0 {
+        let needle = "${p.name} +${p.n}"
+        if old == needle {
+            let (base, n) = parse_legacy_entry(new)
+            let name = squash(base)
+            if name.len() > 0 {
+                return (Person { id: 0, name: name, n: n }, true)
+            }
+        }
+    }
+    if p.name.contains(old) {
+        return (Person { id: p.id, name: p.name.replace(old, new), n: p.n }, true)
+    }
+    (p.clone(), false)
+}
+
+pub fn apply_text_replacements(move rally: Rally, move repls: Map<str, str>) -> (Rally, Map<str, str>, bool) {
+    let changed: bool = false
+    let keys: Vec<str> = []
+    for k in repls.keys_view() {
+        keys.push(k.clone())
+    }
+    let i: u64 = 0
+    while i < keys.len() {
+        let old = keys[i].clone()
+        if old.len() == 0 || !repls.contains_str(old) {
+            i += 1
+            continue
+        }
+        let new = repls.lookup(old).unwrap_or("").clone()
+        let slot_opt = slot_old_num(old)
+        if slot_opt is .Some(num) {
+            let (r2, hit) = apply_slot_replacement(move rally, num, new)
+            rally = r2
+            if hit {
+                repls.remove(old)
+                changed = true
+            }
+            i += 1
+            continue
+        }
+        let hit: bool = false
+        let (name2, h1) = replace_in_str(rally.name, old, new)
+        rally.name = name2; if h1 { hit = true }
+        let (date2, h2) = replace_in_str(rally.date, old, new)
+        rally.date = date2; if h2 { hit = true }
+
+        let limit_str = "${rally.limit}"
+        if limit_str.contains(old) {
+            let replaced = limit_str.replace(old, new)
+            let nv = parse_limit(replaced)
+            if nv is .Some(v) {
+                if v > 0 { rally.limit = v; hit = true }
+            }
+        }
+
+        let (p2, h3) = replace_person(rally.initiator, old, new)
+        rally.initiator = p2; if h3 { hit = true }
+
+        let si: u64 = 0
+        while si < rally.signed_up.len() {
+            let (pp, hh) = replace_person(rally.signed_up[si], old, new)
+            if hh { (rally.signed_up.set(si, pp) ?? ()); hit = true }
+            si += 1
+        }
+        si = 0
+        while si < rally.waiting_list.len() {
+            let (pp, hh) = replace_person(rally.waiting_list[si], old, new)
+            if hh { (rally.waiting_list.set(si, pp) ?? ()); hit = true }
+            si += 1
+        }
+        si = 0
+        while si < rally.penciled_in.len() {
+            let (pp, hh) = replace_person(rally.penciled_in[si], old, new)
+            if hh { (rally.penciled_in.set(si, pp) ?? ()); hit = true }
+            si += 1
+        }
+
+        if hit {
+            repls.remove(old)
+            changed = true
+        }
+        i += 1
+    }
+    (rally, repls, changed)
+}
+
+// --- rally mutations ---
+
+pub fn remove_at(list: Vec<Person>, idx: u64) -> Vec<Person> {
+    let out: Vec<Person> = []
+    let i: u64 = 0
+    while i < list.len() {
+        if i != idx { out.push(list[i].clone()) }
+        i += 1
+    }
+    out
+}
+
+pub fn next_instance(r: Rally, user_id: i64, username: str, first_name: str, last_name: str) -> Option<Person> {
+    let count: u64 = 0
+    let max_n: u64 = 0
+    let all = lists(r)
+    let li: u64 = 0
+    while li < all.len() {
+        let i: u64 = 0
+        while i < all[li].len() {
+            let p = all[li][i]
+            if person_same_user(p, user_id, username, first_name, last_name) {
+                count += 1
+                if p.n > max_n { max_n = p.n }
+            }
+            i += 1
+        }
+        li += 1
+    }
+    if max_n >= MAX_PLUS_FRIENDS {
+        return .None
+    }
+    let n: u64 = if count > 0 { max_n + 1 } else { 0 }
+    .Some(Person { id: user_id, name: display_name_user(user_id, username, first_name, last_name), n: n })
+}
+
+pub fn min_pencil_index(list: Vec<Person>, user_id: i64, username: str, first_name: str, last_name: str) -> i64 {
+    let idx: i64 = -1
+    let min_n: i64 = -1
+    let i: u64 = 0
+    while i < list.len() {
+        let p = list[i]
+        if person_same_user(p, user_id, username, first_name, last_name) {
+            let pn: i64 = p.n.to_i64()
+            if min_n == -1 || pn < min_n {
+                min_n = pn
+                idx = i.to_i64()
+            }
+        }
+        i += 1
+    }
+    idx
+}
+
+pub fn unsign_global(move r: Rally, user_id: i64, username: str, first_name: str, last_name: str) -> (Rally, bool) {
+    let where_list = ""
+    let idx: i64 = -1
+    let max_n: i64 = -1
+
+    let i: u64 = 0
+    while i < r.signed_up.len() {
+        let p = r.signed_up[i]
+        if person_same_user(p, user_id, username, first_name, last_name) {
+            let pn: i64 = p.n.to_i64()
+            if pn > max_n { max_n = pn; where_list = "signed"; idx = i.to_i64() }
+        }
+        i += 1
+    }
+    i = 0
+    while i < r.waiting_list.len() {
+        let p = r.waiting_list[i]
+        if person_same_user(p, user_id, username, first_name, last_name) {
+            let pn: i64 = p.n.to_i64()
+            if pn > max_n { max_n = pn; where_list = "waiting"; idx = i.to_i64() }
+        }
+        i += 1
+    }
+    i = 0
+    while i < r.penciled_in.len() {
+        let p = r.penciled_in[i]
+        if person_same_user(p, user_id, username, first_name, last_name) {
+            let pn: i64 = p.n.to_i64()
+            if pn > max_n { max_n = pn; where_list = "pencil"; idx = i.to_i64() }
+        }
+        i += 1
+    }
+
+    if idx == -1 { return (r, false) }
+    let ui: u64 = idx.to_u64()
+    if where_list == "signed" {
+        r.signed_up = remove_at(r.signed_up, ui)
+    } else if where_list == "waiting" {
+        r.waiting_list = remove_at(r.waiting_list, ui)
+    } else if where_list == "pencil" {
+        r.penciled_in = remove_at(r.penciled_in, ui)
+    }
+    (r, true)
+}
+
+pub fn rebalance(move r: Rally) -> Rally {
+    if r.signed_up.len() > r.limit {
+        let over: Vec<Person> = []
+        let i: u64 = r.limit
+        while i < r.signed_up.len() {
+            over.push(r.signed_up[i].clone())
+            i += 1
+        }
+        let kept: Vec<Person> = []
+        i = 0
+        while i < r.limit {
+            kept.push(r.signed_up[i].clone())
+            i += 1
+        }
+        r.signed_up = kept
+        let new_wait: Vec<Person> = []
+        i = 0
+        while i < over.len() { new_wait.push(over[i].clone()); i += 1 }
+        i = 0
+        while i < r.waiting_list.len() { new_wait.push(r.waiting_list[i].clone()); i += 1 }
+        r.waiting_list = new_wait
+    }
+    while r.signed_up.len() < r.limit && r.waiting_list.len() > 0 {
+        r.signed_up.push(r.waiting_list[0].clone())
+        r.waiting_list = remove_at(r.waiting_list, 0)
+    }
+    r
+}
+
+pub fn is_banned_key(ban_list: Vec<str>, key: str) -> bool {
+    if key.len() == 0 { return false }
+    let i: u64 = 0
+    while i < ban_list.len() {
+        if eq_ignore_case(ban_list[i], key) { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn is_banned_user(ban_list: Vec<str>, user_id: i64, username: str, first_name: str, last_name: str) -> bool {
+    let name = display_name_user(user_id, username, first_name, last_name)
+    if is_banned_key(ban_list, name) { return true }
+    let id_str = "$user_id"
+    is_banned_key(ban_list, id_str)
+}
+
+pub fn is_banned_person(ban_list: Vec<str>, p: Person) -> bool {
+    if p.id != 0 {
+        let id_str = "${p.id}"
+        if is_banned_key(ban_list, id_str) { return true }
+    }
+    is_banned_key(ban_list, p.name)
+}
+
+pub fn filter_banned(list: Vec<Person>, ban_list: Vec<str>) -> Vec<Person> {
+    if ban_list.len() == 0 { return list.clone() }
+    let out: Vec<Person> = []
+    let i: u64 = 0
+    while i < list.len() {
+        if !is_banned_person(ban_list, list[i]) {
+            out.push(list[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn add_ban(move ban_list: Vec<str>, user: str) -> Vec<str> {
+    let i: u64 = 0
+    while i < ban_list.len() {
+        if eq_ignore_case(ban_list[i], user) { return ban_list }
+        i += 1
+    }
+    ban_list.push(user.clone())
+    ban_list
+}
+
+pub fn remove_ban(ban_list: Vec<str>, user: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < ban_list.len() {
+        if !eq_ignore_case(ban_list[i], user) {
+            out.push(ban_list[i].clone())
+        }
+        i += 1
+    }
+    out
+}
